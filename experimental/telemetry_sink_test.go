@@ -657,6 +657,7 @@ func TestEventKind_Strings(t *testing.T) {
 		{plugintypes.EngineEventBodyLimitRejected.String(), "body_limit_rejected"},
 		{plugintypes.EngineEventTransaction.String(), "transaction"},
 		{plugintypes.EngineEventInputTruncated.String(), "input_truncated"},
+		{plugintypes.EngineEventRuleError.String(), "rule_error"},
 		{plugintypes.EngineEventKind(0).String(), "unknown"},
 		{types.PhaseRequestHeaders.String(), "request_headers"},
 		{types.PhaseRequestBody.String(), "request_body"},

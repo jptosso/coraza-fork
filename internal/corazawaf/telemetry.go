@@ -206,6 +206,23 @@ func (tx *Transaction) emitBodyLimitRejected(stage plugintypes.InputStage) {
 	})
 }
 
+// emitRuleError emits an EngineEventRuleError event for the given rule ID.
+func (tx *Transaction) emitRuleError(ruleID int, err error) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventRuleError,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		RuleID:        ruleID,
+		Err:           err,
+		Message:       "rule transformation failed",
+	})
+}
+
 // holdArgumentsLimitReached prepares the detection of arguments dropped by a
 // body processor. The URLENCODED and JSON processors stop at SecArgumentsLimit
 // themselves and only set ARGUMENTS_LIMIT_REACHED, which an earlier stage may

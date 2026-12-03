@@ -235,6 +235,10 @@ func (r *Rule) doEvaluate(logger debuglog.Logger, phase types.RulePhase, tx *Tra
 			rid = r.ParentID_
 		}
 		ecol := tx.ruleRemoveTargetByID[rid]
+		// firstTransformErr keeps the first transformation error of this
+		// evaluation so the telemetry sink gets one event per rule evaluation,
+		// however many arguments failed.
+		var firstTransformErr error
 		for _, v := range r.variables {
 			if multiphaseEvaluation && multiphaseSkipVariable(r, v.Variable, phase) {
 				continue
@@ -274,6 +278,9 @@ func (r *Rule) doEvaluate(logger debuglog.Logger, phase types.RulePhase, tx *Tra
 					argsLen = 1
 				}
 				if len(errs) > 0 {
+					if firstTransformErr == nil {
+						firstTransformErr = errs[0]
+					}
 					vWarnLog := vLog.Warn()
 					if vWarnLog.IsEnabled() {
 						for _, err := range errs {
@@ -351,6 +358,9 @@ func (r *Rule) doEvaluate(logger debuglog.Logger, phase types.RulePhase, tx *Tra
 					}
 				}
 			}
+		}
+		if firstTransformErr != nil {
+			tx.emitRuleError(rid, firstTransformErr)
 		}
 	}
 

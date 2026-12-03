@@ -191,6 +191,15 @@ const (
 	// not an engine failure; it is the "was the request fully inspected?"
 	// signal.
 	EngineEventInputTruncated
+
+	// EngineEventRuleError signals that a rule could not be evaluated as
+	// written for some of its input. Today the only source is a
+	// transformation returning an error (for example t:hexDecode on a value
+	// that is not valid hex); the rule still evaluates, on whatever value the
+	// failed transformation returned. RuleID identifies the rule. It is
+	// emitted at most once per rule evaluation, however many arguments
+	// failed.
+	EngineEventRuleError
 )
 
 // EngineEventBodyTruncated is the previous name of
@@ -217,6 +226,8 @@ func (k EngineEventKind) String() string {
 		return "transaction"
 	case EngineEventInputTruncated:
 		return "input_truncated"
+	case EngineEventRuleError:
+		return "rule_error"
 	}
 	return "unknown"
 }
@@ -291,6 +302,11 @@ type EngineEvent struct {
 	// Stage is set for EngineEventInputTruncated and
 	// EngineEventBodyLimitRejected, and zero otherwise.
 	Stage InputStage
+
+	// RuleID is set for EngineEventRuleError: the ID of the rule, or of the
+	// chain's parent rule for a chained rule. Zero otherwise. Rule IDs are
+	// not a bounded label set; aggregate before using them as metric labels.
+	RuleID int
 
 	// Err is the underlying error. May be nil when only Message is set.
 	Err error
