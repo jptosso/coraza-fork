@@ -139,8 +139,84 @@ func (tx *Transaction) emitEngineError(kind plugintypes.EngineEventKind, err err
 	sink.OnEngineError(plugintypes.EngineEvent{
 		Kind:          kind,
 		TransactionID: tx.id,
+		Context:       tx.context,
 		Phase:         tx.lastPhase,
 		Err:           err,
 		Message:       msg,
 	})
+}
+
+// emitInputTruncated emits an EngineEventInputTruncated event the first time
+// input is dropped at the given stage in this transaction. Later drops at the
+// same stage are not reported again, so the number of sink calls is bounded
+// by the number of stages rather than by the size of the input.
+func (tx *Transaction) emitInputTruncated(stage plugintypes.InputStage, msg string) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	bit := uint8(1) << stage
+	if tx.truncatedStages&bit != 0 {
+		return
+	}
+	tx.truncatedStages |= bit
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventInputTruncated,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		Stage:         stage,
+		Message:       msg,
+	})
+}
+
+// emitBodyLimitRejected emits an EngineEventBodyLimitRejected event for a
+// body refused under the Reject limit action.
+func (tx *Transaction) emitBodyLimitRejected(stage plugintypes.InputStage) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventBodyLimitRejected,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		Stage:         stage,
+		Message:       "body exceeded configured limit",
+	})
+}
+
+// holdArgumentsLimitReached prepares the detection of arguments dropped by a
+// body processor. The URLENCODED and JSON processors stop at SecArgumentsLimit
+// themselves and only set ARGUMENTS_LIMIT_REACHED, which an earlier stage may
+// already have set. When a sink is configured and the variable is set, it is
+// cleared for the duration of the processor call, and true is returned so
+// that emitBodyArgumentsTruncated restores it. No rule runs in between, so
+// rules see the same value as without telemetry. With no sink this does
+// nothing and returns false.
+func (tx *Transaction) holdArgumentsLimitReached() bool {
+	if tx.WAF.TelemetrySink == nil {
+		return false
+	}
+	if tx.variables.argumentsLimitReached.Get() != "1" {
+		return false
+	}
+	tx.variables.argumentsLimitReached.Set("0")
+	return true
+}
+
+// emitBodyArgumentsTruncated reports arguments dropped by the body processor
+// that just ran, and restores ARGUMENTS_LIMIT_REACHED if
+// holdArgumentsLimitReached cleared it.
+func (tx *Transaction) emitBodyArgumentsTruncated(held bool, stage plugintypes.InputStage) {
+	if tx.WAF.TelemetrySink == nil {
+		return
+	}
+	if tx.variables.argumentsLimitReached.Get() == "1" {
+		tx.emitInputTruncated(stage, "body processor arguments over limit")
+	}
+	if held {
+		tx.variables.argumentsLimitReached.Set("1")
+	}
 }

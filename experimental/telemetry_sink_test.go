@@ -384,12 +384,12 @@ func TestTelemetrySink_BodyTruncated(t *testing.T) {
 
 	var found bool
 	for _, e := range sink.errors {
-		if e.Kind == plugintypes.EngineEventBodyTruncated {
+		if e.Kind == plugintypes.EngineEventBodyLimitRejected {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("expected body_truncated engine.error, got %+v", sink.errors)
+		t.Fatalf("expected body_limit_rejected engine.error, got %+v", sink.errors)
 	}
 }
 
@@ -653,8 +653,9 @@ func TestEventKind_Strings(t *testing.T) {
 		{plugintypes.EngineEventInit.String(), "init"},
 		{plugintypes.EngineEventParse.String(), "parse"},
 		{plugintypes.EngineEventBodyProcessor.String(), "body_processor"},
-		{plugintypes.EngineEventBodyTruncated.String(), "body_truncated"},
+		{plugintypes.EngineEventBodyLimitRejected.String(), "body_limit_rejected"},
 		{plugintypes.EngineEventTransaction.String(), "transaction"},
+		{plugintypes.EngineEventInputTruncated.String(), "input_truncated"},
 		{plugintypes.EngineEventKind(0).String(), "unknown"},
 		{types.PhaseRequestHeaders.String(), "request_headers"},
 		{types.PhaseRequestBody.String(), "request_body"},

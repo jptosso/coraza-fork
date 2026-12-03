@@ -137,6 +137,10 @@ type Transaction struct {
 	variables TransactionVariables
 
 	transformationCache map[transformationKey]transformationValue
+
+	// truncatedStages has bit 1<<stage set once an input-truncation event
+	// has been emitted for that plugintypes.InputStage in this transaction.
+	truncatedStages uint8
 }
 
 func (tx *Transaction) ID() string {
@@ -800,6 +804,7 @@ func (tx *Transaction) ExtractGetArguments(uri string) {
 	}
 	if truncated {
 		tx.variables.argumentsLimitReached.Set("1")
+		tx.emitInputTruncated(plugintypes.InputStageArgsGet, "get request arguments over limit")
 	}
 }
 
@@ -808,6 +813,7 @@ func (tx *Transaction) AddGetRequestArgument(key string, value string) {
 	if tx.checkArgumentLimit(tx.variables.argsGet) {
 		tx.variables.argumentsLimitReached.Set("1")
 		tx.debugLogger.Warn().Msg("skipping get request argument, over limit")
+		tx.emitInputTruncated(plugintypes.InputStageArgsGet, "get request arguments over limit")
 		return
 	}
 	tx.variables.argsGet.Add(key, value)
@@ -818,6 +824,7 @@ func (tx *Transaction) AddPostRequestArgument(key string, value string) {
 	if tx.checkArgumentLimit(tx.variables.argsPost) {
 		tx.variables.argumentsLimitReached.Set("1")
 		tx.debugLogger.Warn().Msg("skipping post request argument, over limit")
+		tx.emitInputTruncated(plugintypes.InputStageArgsPost, "post request arguments over limit")
 		return
 	}
 	tx.variables.argsPost.Add(key, value)
@@ -828,6 +835,7 @@ func (tx *Transaction) AddPathRequestArgument(key string, value string) {
 	if tx.checkArgumentLimit(tx.variables.argsPath) {
 		tx.variables.argumentsLimitReached.Set("1")
 		tx.debugLogger.Warn().Msg("skipping path request argument, over limit")
+		tx.emitInputTruncated(plugintypes.InputStageArgsPath, "path request arguments over limit")
 		return
 	}
 	tx.variables.argsPath.Add(key, value)
@@ -848,6 +856,7 @@ func (tx *Transaction) AddResponseArgument(key string, value string) {
 	if tx.variables.responseArgs.TotalValues() >= tx.WAF.ArgumentLimit {
 		tx.variables.argumentsLimitReached.Set("1")
 		tx.debugLogger.Warn().Msg("skipping response argument, over limit")
+		tx.emitInputTruncated(plugintypes.InputStageArgsResponse, "response arguments over limit")
 		return
 	}
 	tx.variables.responseArgs.Add(key, value)
@@ -949,13 +958,13 @@ func (tx *Transaction) ProcessRequestHeaders() *types.Interruption {
 	return tx.interruption
 }
 
-func setAndReturnBodyLimitInterruption(tx *Transaction, status int) (*types.Interruption, int, error) {
+func setAndReturnBodyLimitInterruption(tx *Transaction, status int, stage plugintypes.InputStage) (*types.Interruption, int, error) {
 	tx.debugLogger.Warn().Msg("Disrupting transaction with body size above the configured limit (Action Reject)")
 	tx.interruption = &types.Interruption{
 		Status: status,
 		Action: "deny",
 	}
-	tx.emitEngineError(plugintypes.EngineEventBodyTruncated, nil, "body exceeded configured limit")
+	tx.emitBodyLimitRejected(stage)
 	return tx.interruption, 0, nil
 }
 
@@ -998,12 +1007,13 @@ func (tx *Transaction) WriteRequestBody(b []byte) (*types.Interruption, int, err
 		tx.variables.inboundDataError.Set("1")
 		if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionReject {
 			// We interrupt this transaction in case RequestBodyLimitAction is Reject
-			return setAndReturnBodyLimitInterruption(tx, 413)
+			return setAndReturnBodyLimitInterruption(tx, 413, plugintypes.InputStageRequestBody)
 		}
 
 		if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionProcessPartial {
 			writingBytes = tx.RequestBodyLimit - tx.requestBodyBuffer.length
 			runProcessRequestBody = true
+			tx.emitInputTruncated(plugintypes.InputStageRequestBody, "request body reached the configured limit")
 		}
 	}
 
@@ -1063,12 +1073,13 @@ func (tx *Transaction) ReadRequestBodyFrom(r io.Reader) (*types.Interruption, in
 		if tx.requestBodyBuffer.length+writingBytes >= tx.RequestBodyLimit {
 			tx.variables.inboundDataError.Set("1")
 			if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionReject {
-				return setAndReturnBodyLimitInterruption(tx, 413)
+				return setAndReturnBodyLimitInterruption(tx, 413, plugintypes.InputStageRequestBody)
 			}
 
 			if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionProcessPartial {
 				writingBytes = tx.RequestBodyLimit - tx.requestBodyBuffer.length
 				runProcessRequestBody = true
+				tx.emitInputTruncated(plugintypes.InputStageRequestBody, "request body reached the configured limit")
 			}
 		}
 	} else {
@@ -1083,11 +1094,12 @@ func (tx *Transaction) ReadRequestBodyFrom(r io.Reader) (*types.Interruption, in
 	if tx.requestBodyBuffer.length == tx.RequestBodyLimit {
 		tx.variables.inboundDataError.Set("1")
 		if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionReject {
-			return setAndReturnBodyLimitInterruption(tx, 413)
+			return setAndReturnBodyLimitInterruption(tx, 413, plugintypes.InputStageRequestBody)
 		}
 
 		if tx.WAF.RequestBodyLimitAction == types.BodyLimitActionProcessPartial {
 			runProcessRequestBody = true
+			tx.emitInputTruncated(plugintypes.InputStageRequestBody, "request body reached the configured limit")
 		}
 	}
 
@@ -1176,12 +1188,15 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
 		Str("body_processor", rbp).
 		Msg("Attempting to process request body")
 
-	if err := bodyprocessor.ProcessRequest(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
+	heldLimitReached := tx.holdArgumentsLimitReached()
+	err = bodyprocessor.ProcessRequest(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
 		Mime:                      mimeType,
 		StoragePath:               tx.WAF.UploadDir,
 		RequestBodyRecursionLimit: tx.WAF.RequestBodyJsonDepthLimit,
 		ArgumentLimit:             tx.WAF.ArgumentLimit,
-	}); err != nil {
+	})
+	tx.emitBodyArgumentsTruncated(heldLimitReached, plugintypes.InputStageArgsPost)
+	if err != nil {
 		tx.debugLogger.Error().Err(err).Msg("Failed to process request body")
 		tx.generateRequestBodyError(err)
 		tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
@@ -1269,12 +1284,13 @@ func (tx *Transaction) WriteResponseBody(b []byte) (*types.Interruption, int, er
 		tx.variables.outboundDataError.Set("1")
 		if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionReject {
 			// We interrupt this transaction in case ResponseBodyLimitAction is Reject
-			return setAndReturnBodyLimitInterruption(tx, 500)
+			return setAndReturnBodyLimitInterruption(tx, 500, plugintypes.InputStageResponseBody)
 		}
 
 		if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionProcessPartial {
 			writingBytes = tx.ResponseBodyLimit - tx.responseBodyBuffer.length
 			runProcessResponseBody = true
+			tx.emitInputTruncated(plugintypes.InputStageResponseBody, "response body reached the configured limit")
 		}
 	}
 	w, err := tx.responseBodyBuffer.Write(b[:writingBytes])
@@ -1319,12 +1335,13 @@ func (tx *Transaction) ReadResponseBodyFrom(r io.Reader) (*types.Interruption, i
 		if tx.responseBodyBuffer.length+writingBytes >= tx.ResponseBodyLimit {
 			tx.variables.outboundDataError.Set("1")
 			if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionReject {
-				return setAndReturnBodyLimitInterruption(tx, 500)
+				return setAndReturnBodyLimitInterruption(tx, 500, plugintypes.InputStageResponseBody)
 			}
 
 			if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionProcessPartial {
 				writingBytes = tx.ResponseBodyLimit - tx.responseBodyBuffer.length
 				runProcessResponseBody = true
+				tx.emitInputTruncated(plugintypes.InputStageResponseBody, "response body reached the configured limit")
 			}
 		}
 	} else {
@@ -1339,11 +1356,12 @@ func (tx *Transaction) ReadResponseBodyFrom(r io.Reader) (*types.Interruption, i
 	if tx.responseBodyBuffer.length == tx.ResponseBodyLimit {
 		tx.variables.outboundDataError.Set("1")
 		if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionReject {
-			return setAndReturnBodyLimitInterruption(tx, 500)
+			return setAndReturnBodyLimitInterruption(tx, 500, plugintypes.InputStageResponseBody)
 		}
 
 		if tx.WAF.ResponseBodyLimitAction == types.BodyLimitActionProcessPartial {
 			runProcessResponseBody = true
+			tx.emitInputTruncated(plugintypes.InputStageResponseBody, "response body reached the configured limit")
 		}
 	}
 
@@ -1410,10 +1428,13 @@ func (tx *Transaction) ProcessResponseBody() (*types.Interruption, error) {
 		}
 
 		tx.debugLogger.Debug().Str("body_processor", bp).Msg("Attempting to process response body")
-		if err := b.ProcessResponse(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
+		heldLimitReached := tx.holdArgumentsLimitReached()
+		err = b.ProcessResponse(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
 			ResponseBodyRecursionLimit: tx.WAF.ResponseBodyJsonDepthLimit,
 			ArgumentLimit:              tx.WAF.ArgumentLimit,
-		}); err != nil {
+		})
+		tx.emitBodyArgumentsTruncated(heldLimitReached, plugintypes.InputStageArgsResponse)
+		if err != nil {
 			tx.debugLogger.Error().Err(err).Msg("Failed to process response body")
 			tx.generateResponseBodyError(err)
 		}

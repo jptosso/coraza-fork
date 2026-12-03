@@ -143,15 +143,36 @@ const (
 	// processor (URLENCODED, JSON, XML, etc.).
 	EngineEventBodyProcessor
 
-	// EngineEventBodyTruncated signals that a request or response body was
-	// truncated because it exceeded the configured limit and the engine
-	// interrupted the transaction as a result. This is not an unexpected
-	// failure but operators need to see it to tune limits.
-	EngineEventBodyTruncated
+	// EngineEventBodyLimitRejected signals that a request or response body
+	// exceeded its configured limit with SecRequestBodyLimitAction (or
+	// SecResponseBodyLimitAction) set to Reject, and the engine interrupted
+	// the transaction (413 for requests, 500 for responses). Nothing was
+	// inspected partially: the transaction was refused. Stage is
+	// InputStageRequestBody or InputStageResponseBody. For bodies that were
+	// cut at the limit and inspected anyway (ProcessPartial), see
+	// EngineEventInputTruncated.
+	EngineEventBodyLimitRejected
 
 	// EngineEventTransaction signals a generic transaction-time error.
 	EngineEventTransaction
+
+	// EngineEventInputTruncated signals that part of the input was dropped
+	// before the rules could see it, so the transaction was evaluated on
+	// partial input. Stage says where. It is emitted at most once per stage
+	// per transaction, however many arguments or bytes were dropped, so an
+	// attacker cannot multiply sink calls by sending more input. This is
+	// not an engine failure; it is the "was the request fully inspected?"
+	// signal.
+	EngineEventInputTruncated
 )
+
+// EngineEventBodyTruncated is the previous name of
+// EngineEventBodyLimitRejected. It fires only on the Reject path, where the
+// body is refused rather than truncated.
+//
+// Deprecated: use EngineEventBodyLimitRejected, or EngineEventInputTruncated
+// for bodies that were cut at the limit and inspected.
+const EngineEventBodyTruncated = EngineEventBodyLimitRejected
 
 // String returns a short, stable identifier for the kind suitable for use
 // as a metric label value or a log key.
@@ -163,10 +184,60 @@ func (k EngineEventKind) String() string {
 		return "parse"
 	case EngineEventBodyProcessor:
 		return "body_processor"
-	case EngineEventBodyTruncated:
-		return "body_truncated"
+	case EngineEventBodyLimitRejected:
+		return "body_limit_rejected"
 	case EngineEventTransaction:
 		return "transaction"
+	case EngineEventInputTruncated:
+		return "input_truncated"
+	}
+	return "unknown"
+}
+
+// InputStage names where input was dropped or refused. The set is fixed so
+// sinks can use it as a bounded metric label.
+type InputStage uint8
+
+const (
+	// InputStageArgsGet: query-string arguments over SecArgumentsLimit.
+	InputStageArgsGet InputStage = iota + 1
+
+	// InputStageArgsPost: request body arguments over SecArgumentsLimit,
+	// whether added by the connector or by a body processor
+	// (URLENCODED, JSON).
+	InputStageArgsPost
+
+	// InputStageArgsPath: path arguments over SecArgumentsLimit.
+	InputStageArgsPath
+
+	// InputStageArgsResponse: response arguments over SecArgumentsLimit,
+	// whether added by the connector or by a response body processor.
+	InputStageArgsResponse
+
+	// InputStageRequestBody: the request body reached SecRequestBodyLimit.
+	InputStageRequestBody
+
+	// InputStageResponseBody: the response body reached
+	// SecResponseBodyLimit.
+	InputStageResponseBody
+)
+
+// String returns a short, stable identifier for the stage suitable for use
+// as a metric label value or a log key.
+func (s InputStage) String() string {
+	switch s {
+	case InputStageArgsGet:
+		return "args_get"
+	case InputStageArgsPost:
+		return "args_post"
+	case InputStageArgsPath:
+		return "args_path"
+	case InputStageArgsResponse:
+		return "args_response"
+	case InputStageRequestBody:
+		return "request_body"
+	case InputStageResponseBody:
+		return "response_body"
 	}
 	return "unknown"
 }
@@ -181,9 +252,18 @@ type EngineEvent struct {
 	// for init- or parse-time failures that have no transaction.
 	TransactionID string
 
+	// Context is the transaction context for transaction-scoped events, so
+	// sinks can chain them to the request trace like TransactionEvent and
+	// RuleMatchEvent. nil when there is no transaction.
+	Context context.Context
+
 	// Phase is the rule phase in which the failure occurred. Zero when the
 	// failure is not phase-scoped.
 	Phase types.RulePhase
+
+	// Stage is set for EngineEventInputTruncated and
+	// EngineEventBodyLimitRejected, and zero otherwise.
+	Stage InputStage
 
 	// Err is the underlying error. May be nil when only Message is set.
 	Err error
@@ -286,6 +366,7 @@ type TelemetrySink interface {
 	OnRuleMatch(ev RuleMatchEvent)
 
 	// OnEngineError is invoked for engine-internal failures that are not rule
-	// matches (body processor errors, body truncation, etc.).
+	// matches (body processor errors, rejected bodies, etc.) and for input
+	// that was truncated before inspection.
 	OnEngineError(ev EngineEvent)
 }
