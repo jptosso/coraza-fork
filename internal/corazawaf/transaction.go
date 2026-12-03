@@ -1511,6 +1511,7 @@ func (tx *Transaction) ProcessLogging() {
 		tx.debugLogger.Error().
 			Err(err).
 			Msg("Failed to write audit log")
+		tx.emitEngineError(plugintypes.EngineEventTransaction, err, "audit log write failed")
 	}
 }
 
@@ -1812,7 +1813,9 @@ func (tx *Transaction) Close() error {
 		return nil
 	}
 
-	return fmt.Errorf("transaction close failed: %v", errors.Join(errs...))
+	err := fmt.Errorf("transaction close failed: %v", errors.Join(errs...))
+	tx.emitEngineError(plugintypes.EngineEventTransaction, err, "transaction close failed")
+	return err
 }
 
 // String will return a string with the transaction debug information

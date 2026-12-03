@@ -17,8 +17,8 @@ type wafConfigWithTelemetrySink interface {
 }
 
 // WAFConfigWithTelemetrySink attaches a TelemetrySink to the provided
-// WAFConfig. A nil sink disables telemetry emission without allocation on
-// the hot path.
+// WAFConfig. A nil sink, including a typed nil such as a nil *mySink,
+// disables telemetry emission without allocation on the hot path.
 //
 // The returned WAFConfig is a new value; the input is not mutated. If the
 // provided WAFConfig does not support telemetry (e.g. a third-party
@@ -67,9 +67,18 @@ type wafWithPerRuleTimingToggle interface {
 	SetPerRuleTimingEnabled(bool)
 }
 
+// wafWithRuleTimingSink is the private capability interface for asking
+// whether the WAF's sink can receive per-rule timing events.
+type wafWithRuleTimingSink interface {
+	HasRuleTimingSink() bool
+}
+
 // WAFEnablePerRuleTiming toggles per-rule timing on a running WAF. Returns
 // true when the operation was honoured, false when the WAF implementation
-// does not support runtime telemetry toggles (e.g. a third-party WAF).
+// does not support runtime telemetry toggles (e.g. a third-party WAF), and
+// false when enabling has no effect because no sink is configured or the
+// sink does not implement plugintypes.RuleTimingSink. Disabling is always
+// honoured on a supporting WAF.
 //
 // Safe to call concurrently with active transactions; the change is
 // observed on the next rule-evaluation loop.
@@ -79,11 +88,17 @@ type wafWithPerRuleTimingToggle interface {
 //
 // This API is experimental and may change before Coraza v4.
 func WAFEnablePerRuleTiming(waf coraza.WAF, enabled bool) bool {
-	if w, ok := waf.(wafWithPerRuleTimingToggle); ok {
-		w.SetPerRuleTimingEnabled(enabled)
-		return true
+	w, ok := waf.(wafWithPerRuleTimingToggle)
+	if !ok {
+		return false
 	}
-	return false
+	w.SetPerRuleTimingEnabled(enabled)
+	if enabled {
+		if s, ok := waf.(wafWithRuleTimingSink); ok && !s.HasRuleTimingSink() {
+			return false
+		}
+	}
+	return true
 }
 
 // NoopTelemetrySink returns a plugintypes.TelemetrySink that discards every

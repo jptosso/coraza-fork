@@ -5,6 +5,7 @@ package coraza
 
 import (
 	"io/fs"
+	"reflect"
 
 	"github.com/corazawaf/coraza/v3/debuglog"
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
@@ -131,15 +132,33 @@ func (c *wafConfig) WithRuleObserver(observer func(rule types.RuleMetadata)) WAF
 
 // WithTelemetrySink attaches a TelemetrySink to the WAF configuration.
 // A nil sink is treated the same as no sink and disables event emission
-// with zero hot-path cost.
+// with zero hot-path cost. A typed nil (a nil pointer, map, func, ...
+// stored in the interface) counts as nil too: its methods would otherwise
+// be called and most of them would panic on the nil receiver.
 //
 // This method is not part of the public WAFConfig interface; callers must
 // use experimental.WAFConfigWithTelemetrySink to set it. It may be promoted
 // to the stable API in Coraza v4.
 func (c *wafConfig) WithTelemetrySink(sink plugintypes.TelemetrySink) WAFConfig {
 	ret := c.clone()
+	if isNilTelemetrySink(sink) {
+		sink = nil
+	}
 	ret.telemetrySink = sink
 	return ret
+}
+
+// isNilTelemetrySink reports whether sink is nil or a typed nil. It runs
+// once at configuration time, never on the request path.
+func isNilTelemetrySink(sink plugintypes.TelemetrySink) bool {
+	if sink == nil {
+		return true
+	}
+	switch v := reflect.ValueOf(sink); v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
+		return v.IsNil()
+	}
+	return false
 }
 
 // WithPerRuleTiming enables per-rule timing emission at startup. The flag

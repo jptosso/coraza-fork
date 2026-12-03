@@ -47,6 +47,13 @@ func (w *WAF) PerRuleTimingEnabled() bool {
 	return w.perRuleTimingEnabled.Load()
 }
 
+// HasRuleTimingSink reports whether the configured sink implements
+// plugintypes.RuleTimingSink. Without one, enabling per-rule timing has no
+// effect.
+func (w *WAF) HasRuleTimingSink() bool {
+	return w.ruleTimingSink != nil
+}
+
 // emitRuleTimed fires a RuleTimingEvent. Callers (rulegroup.Eval) must have
 // verified that emission should occur by checking the cached
 // tx.WAF.ruleTimingSink pointer against nil — this helper trusts them and

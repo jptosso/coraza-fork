@@ -160,10 +160,15 @@ type RuleMatchEvent struct {
 type EngineEventKind uint8
 
 const (
-	// EngineEventInit signals a failure during WAF construction or validation.
+	// EngineEventInit signals a failure during WAF construction or
+	// validation, emitted from coraza.NewWAF before it returns the error.
+	// TransactionID is empty and Context is nil.
 	EngineEventInit EngineEventKind = iota + 1
 
-	// EngineEventParse signals a failure while parsing SecLang directives.
+	// EngineEventParse signals a failure while parsing SecLang directives,
+	// emitted from coraza.NewWAF before it returns the error. TransactionID
+	// is empty and Context is nil. OnEngineReady is not called for a WAF
+	// whose construction failed.
 	EngineEventParse
 
 	// EngineEventBodyProcessor signals a failure in a configured body
@@ -180,7 +185,10 @@ const (
 	// EngineEventInputTruncated.
 	EngineEventBodyLimitRejected
 
-	// EngineEventTransaction signals a generic transaction-time error.
+	// EngineEventTransaction signals a transaction-time error outside rule
+	// evaluation: the audit log writer failed to write the transaction, or
+	// Transaction.Close failed (temporary upload files not removed, body
+	// buffers not reset).
 	EngineEventTransaction
 
 	// EngineEventInputTruncated signals that part of the input was dropped
