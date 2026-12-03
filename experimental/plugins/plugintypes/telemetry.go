@@ -377,6 +377,51 @@ type RuleTimingSink interface {
 	OnRuleTimed(ev RuleTimingEvent)
 }
 
+// TXVariables is a read-only view of a transaction's TX collection, the
+// variables rules write with setvar (for CRS: tx.inbound_anomaly_score_pl1,
+// tx.blocking_inbound_anomaly_score, tx.inbound_anomaly_score_threshold,
+// ...). It is only valid during the call that received it: the engine
+// resets the collection when that call returns.
+type TXVariables interface {
+	// Get returns the values stored under key, which is matched
+	// case-insensitively, or nil when the key is not set. The returned
+	// slice is a copy the caller may keep.
+	Get(key string) []string
+}
+
+// TXVariablesEvent is passed to TXVariablesSink.OnTXVariables once per
+// transaction, from Transaction.Close, before the transaction's variables
+// are reset and before the TransactionEventFinish event.
+type TXVariablesEvent struct {
+	// TransactionID is the transaction identifier and is always set.
+	TransactionID string
+
+	// Context is the transaction context. Never nil.
+	Context context.Context
+
+	// Interruption is the transaction's final interruption, as on the
+	// Finish event. nil if the transaction was not interrupted.
+	Interruption *types.Interruption
+
+	// TX reads the transaction's TX variables. Valid only during the call.
+	TX TXVariables
+}
+
+// TXVariablesSink is an optional extension interface for exporting values
+// that rule sets keep in TX variables, such as anomaly scores and their
+// thresholds. Coraza core does not know which TX variables matter; the sink
+// decides which keys to read and how to bucket them. The engine
+// type-asserts once at NewWAF time and caches the result, so sinks that do
+// not implement it pay nothing.
+//
+// OnTXVariables runs inside Transaction.Close. If it panics, the engine
+// still resets the transaction before the panic propagates, so the pooled
+// transaction is clean. Implementations MUST otherwise follow the same
+// non-blocking / concurrent-safe / no-panic contract as TelemetrySink.
+type TXVariablesSink interface {
+	OnTXVariables(ev TXVariablesEvent)
+}
+
 // EngineReadyEvent is passed to TelemetrySink.OnEngineReady once per WAF
 // instance, after all directives have been parsed and the WAF has validated.
 // Sinks use it to emit process-scope "info" metrics: what is this node

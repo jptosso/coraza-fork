@@ -165,6 +165,10 @@ type WAF struct {
 	// the hot-path cost is a single atomic load per rule evaluation loop.
 	perRuleTimingEnabled atomic.Bool
 
+	// txVariablesSink is the cached type assertion of TelemetrySink to
+	// plugintypes.TXVariablesSink, populated by SetTelemetrySink.
+	txVariablesSink plugintypes.TXVariablesSink
+
 	// Audit mode status
 	AuditEngine types.AuditEngineStatus
 

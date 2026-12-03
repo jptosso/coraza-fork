@@ -33,6 +33,11 @@ func (w *WAF) SetTelemetrySink(sink plugintypes.TelemetrySink) {
 	} else {
 		w.ruleTimingSink = nil
 	}
+	if ts, ok := sink.(plugintypes.TXVariablesSink); ok {
+		w.txVariablesSink = ts
+	} else {
+		w.txVariablesSink = nil
+	}
 }
 
 // SetPerRuleTimingEnabled toggles per-rule timing emission at runtime.
@@ -133,6 +138,31 @@ func (tx *Transaction) emitBodyProcessed(phase types.RulePhase, processor string
 		InterruptionPhase: tx.interruptionPhase,
 		BodyProcessor:     strings.ToLower(processor),
 		BodyProcessorErr:  err,
+	})
+}
+
+// txVariablesView is the read-only plugintypes.TXVariables handed to a
+// TXVariablesSink. Converting a *Transaction to it does not allocate.
+type txVariablesView Transaction
+
+// Get implements plugintypes.TXVariables.
+func (v *txVariablesView) Get(key string) []string {
+	return v.variables.tx.Get(key)
+}
+
+// emitTXVariables hands the TX collection to a TXVariablesSink. It must run
+// before the variables are reset; Close makes sure they are reset even if
+// the sink does not return.
+func (tx *Transaction) emitTXVariables() {
+	sink := tx.WAF.txVariablesSink
+	if sink == nil {
+		return
+	}
+	sink.OnTXVariables(plugintypes.TXVariablesEvent{
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Interruption:  tx.interruption,
+		TX:            (*txVariablesView)(tx),
 	})
 }
 

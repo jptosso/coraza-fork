@@ -1762,19 +1762,10 @@ func (tx *Transaction) auditLogCollectFiles() []plugintypes.AuditLogTransactionR
 	return files
 }
 
-// Close closes the transaction after phase 5
-// This method helps the GC to clean up the transaction faster and release resources
-// It also allows caches the transaction back into the sync.Pool
-func (tx *Transaction) Close() error {
-	// Defers execute LIFO: txPool.Put is registered first so it runs last.
-	// emitTransactionFinish runs between the cleanup body (variables.reset
-	// / buffer.Reset below) and the pool put, so if a user-supplied sink
-	// panics the cleanup has already run and the transaction is returned
-	// to the pool in a clean state. Without this ordering a panicking sink
-	// would leave dirty buffers and stale variables in the pooled tx.
-	defer tx.WAF.txPool.Put(tx)
-	defer tx.emitTransactionFinish()
-
+// releaseResources removes the temporary upload files that are not kept, and
+// resets the variables, the transformation cache and the body buffers, so that
+// the transaction can go back to the pool. Close calls it exactly once.
+func (tx *Transaction) releaseResources() []error {
 	var errs []error
 	if environment.HasAccessToFS {
 		// UploadKeepFilesRelevantOnly keeps temporary files only when there are
@@ -1809,6 +1800,38 @@ func (tx *Transaction) Close() error {
 	if err := tx.responseBodyBuffer.Reset(); err != nil {
 		errs = append(errs, fmt.Errorf("reseting response body buffer: %v", err))
 	}
+	return errs
+}
+
+// Close closes the transaction after phase 5
+// This method helps the GC to clean up the transaction faster and release resources
+// It also allows caches the transaction back into the sync.Pool
+func (tx *Transaction) Close() error {
+	// Defers execute LIFO: txPool.Put is registered first so it runs last.
+	// emitTransactionFinish runs between the cleanup body (releaseResources
+	// below) and the pool put, so if a user-supplied sink panics the cleanup
+	// has already run and the transaction is returned to the pool in a clean
+	// state. Without this ordering a panicking sink would leave dirty buffers
+	// and stale variables in the pooled tx.
+	defer tx.WAF.txPool.Put(tx)
+	defer tx.emitTransactionFinish()
+
+	// A TXVariablesSink reads the TX variables before releaseResources resets
+	// them. If the sink panics or leaves through runtime.Goexit, the deferred
+	// call still releases the resources before Finish and the pool put, and a
+	// panic keeps the sink's stack.
+	if tx.WAF.txVariablesSink != nil {
+		sinkReturned := false
+		defer func() {
+			if !sinkReturned {
+				_ = tx.releaseResources()
+			}
+		}()
+		tx.emitTXVariables()
+		sinkReturned = true
+	}
+
+	errs := tx.releaseResources()
 
 	if tx.IsInterrupted() {
 		tx.debugLogger.Debug().
