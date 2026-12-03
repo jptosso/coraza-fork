@@ -1179,7 +1179,9 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
 	}
 	bodyprocessor, err := bodyprocessors.GetBodyProcessor(rbp)
 	if err != nil {
-		tx.generateRequestBodyError(errors.New("invalid body processor"))
+		err = errors.New("invalid body processor")
+		tx.generateRequestBodyError(err)
+		tx.emitBodyProcessed(types.PhaseRequestBody, rbp, err)
 		tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
 		return tx.interruption, nil
 	}
@@ -1199,9 +1201,11 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
 	if err != nil {
 		tx.debugLogger.Error().Err(err).Msg("Failed to process request body")
 		tx.generateRequestBodyError(err)
+		tx.emitBodyProcessed(types.PhaseRequestBody, rbp, err)
 		tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
 		return tx.interruption, nil
 	}
+	tx.emitBodyProcessed(types.PhaseRequestBody, rbp, nil)
 
 	tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
 	return tx.interruption, nil
@@ -1422,7 +1426,9 @@ func (tx *Transaction) ProcessResponseBody() (*types.Interruption, error) {
 	if bp := tx.variables.resBodyProcessor.Get(); bp != "" {
 		b, err := bodyprocessors.GetBodyProcessor(bp)
 		if err != nil {
-			tx.generateResponseBodyError(errors.New("invalid body processor"))
+			bpErr := errors.New("invalid body processor")
+			tx.generateResponseBodyError(bpErr)
+			tx.emitBodyProcessed(types.PhaseResponseBody, bp, bpErr)
 			tx.WAF.Rules.Eval(types.PhaseResponseBody, tx)
 			return tx.interruption, err
 		}
@@ -1438,6 +1444,7 @@ func (tx *Transaction) ProcessResponseBody() (*types.Interruption, error) {
 			tx.debugLogger.Error().Err(err).Msg("Failed to process response body")
 			tx.generateResponseBodyError(err)
 		}
+		tx.emitBodyProcessed(types.PhaseResponseBody, bp, err)
 	} else {
 		buf := new(strings.Builder)
 		length, err := io.Copy(buf, reader)

@@ -12,7 +12,9 @@ import (
 
 // TransactionEventKind classifies a TransactionEvent. The engine emits exactly
 // one Start event per transaction, one PhaseEnd event per phase actually
-// evaluated, and one Finish event when the transaction is closed.
+// evaluated, one BodyProcessed event per body handed to a body processor, and
+// one Finish event when the transaction is closed. Sinks should ignore kinds
+// they do not know.
 type TransactionEventKind uint8
 
 const (
@@ -27,6 +29,14 @@ const (
 	// TransactionEventFinish is emitted once, at transaction close. Carries
 	// the final interruption (if any) so a sink can classify the outcome.
 	TransactionEventFinish
+
+	// TransactionEventBodyProcessed is emitted once for each request or
+	// response body handed to a body processor, after the processor ran and
+	// before the rules of that phase are evaluated. BodyProcessor names the
+	// processor and BodyProcessorErr is nil on success, so a sink can count
+	// results by processor and ok|error. Bodies with no processor
+	// configured do not produce this event.
+	TransactionEventBodyProcessed
 )
 
 // String returns a short, stable identifier for the event kind suitable for
@@ -39,6 +49,8 @@ func (k TransactionEventKind) String() string {
 		return "phase_end"
 	case TransactionEventFinish:
 		return "finish"
+	case TransactionEventBodyProcessed:
+		return "body_processed"
 	}
 	return "unknown"
 }
@@ -59,8 +71,10 @@ type TransactionEvent struct {
 	// to their tracer so spans chain to the parent request trace. Never nil.
 	Context context.Context
 
-	// Phase is only meaningful for TransactionEventPhaseEnd and identifies
-	// which phase just finished evaluating.
+	// Phase is only meaningful for TransactionEventPhaseEnd, where it
+	// identifies which phase just finished evaluating, and for
+	// TransactionEventBodyProcessed, where it is PhaseRequestBody or
+	// PhaseResponseBody.
 	Phase types.RulePhase
 
 	// PhaseDuration is only meaningful for TransactionEventPhaseEnd and
@@ -79,6 +93,19 @@ type TransactionEvent struct {
 	// interruption. For TransactionEventFinish it is the terminal decision.
 	// nil if the transaction has not been interrupted.
 	Interruption *types.Interruption
+
+	// BodyProcessor is only meaningful for TransactionEventBodyProcessed:
+	// the lowercase name of the body processor that ran (for example
+	// "urlencoded", "json", "xml", "multipart"), as set by
+	// REQBODY_PROCESSOR / RESBODY_PROCESSOR. Its values come from the rule
+	// set, not from the request.
+	BodyProcessor string
+
+	// BodyProcessorErr is only meaningful for TransactionEventBodyProcessed:
+	// nil when the body was processed, the processor's error otherwise
+	// (including an unknown processor name). The same error is also
+	// reported through OnEngineError with EngineEventBodyProcessor.
+	BodyProcessorErr error
 }
 
 // RuleMatchEvent is passed to TelemetrySink.OnRuleMatch. It is emitted

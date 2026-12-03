@@ -4,6 +4,7 @@
 package corazawaf
 
 import (
+	"strings"
 	"time"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
@@ -104,6 +105,24 @@ func (tx *Transaction) emitTransactionFinish() {
 		TransactionID: tx.id,
 		Context:       tx.context,
 		Interruption:  tx.interruption,
+	})
+}
+
+// emitBodyProcessed emits a TransactionEventBodyProcessed event for a body
+// that was handed to a body processor. err is nil on success.
+func (tx *Transaction) emitBodyProcessed(phase types.RulePhase, processor string, err error) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnTransaction(plugintypes.TransactionEvent{
+		Kind:             plugintypes.TransactionEventBodyProcessed,
+		TransactionID:    tx.id,
+		Context:          tx.context,
+		Phase:            phase,
+		Interruption:     tx.interruption,
+		BodyProcessor:    strings.ToLower(processor),
+		BodyProcessorErr: err,
 	})
 }
 

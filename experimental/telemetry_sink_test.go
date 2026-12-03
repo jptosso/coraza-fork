@@ -649,6 +649,7 @@ func TestEventKind_Strings(t *testing.T) {
 		{plugintypes.TransactionEventStart.String(), "start"},
 		{plugintypes.TransactionEventPhaseEnd.String(), "phase_end"},
 		{plugintypes.TransactionEventFinish.String(), "finish"},
+		{plugintypes.TransactionEventBodyProcessed.String(), "body_processed"},
 		{plugintypes.TransactionEventKind(0).String(), "unknown"},
 		{plugintypes.EngineEventInit.String(), "init"},
 		{plugintypes.EngineEventParse.String(), "parse"},
