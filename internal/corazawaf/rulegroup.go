@@ -10,7 +10,6 @@ import (
 	"github.com/corazawaf/coraza/v3/internal/corazatypes"
 	utils "github.com/corazawaf/coraza/v3/internal/strings"
 	"github.com/corazawaf/coraza/v3/types"
-	"github.com/corazawaf/coraza/v3/types/variables"
 )
 
 // RuleGroup is a collection of rules
@@ -90,12 +89,20 @@ func (rg *RuleGroup) FindByID(id int) *Rule {
 	return nil
 }
 
-// DiscardPendingChain removes the last rule from the group when it is an open
-// chain starter (HasChain=true). Called when a chain-member parse fails so the
-// partial chain is not left in the rule graph.
+// DiscardPendingChain removes the last rule from the group when its chain is
+// still open, that is when the last link has HasChain set but no Chain yet.
+// Called when a chain-member parse fails so the partial chain is not left in
+// the rule graph. A complete chain is left untouched.
 func (rg *RuleGroup) DiscardPendingChain() {
 	last := len(rg.rules) - 1
-	if last >= 0 && rg.rules[last].HasChain {
+	if last < 0 {
+		return
+	}
+	tail := &rg.rules[last]
+	for tail.Chain != nil {
+		tail = tail.Chain
+	}
+	if tail.HasChain {
 		rg.rules = rg.rules[:last]
 	}
 }
@@ -122,10 +129,11 @@ func (rg *RuleGroup) DeleteByRange(start, end int) {
 }
 
 // DeleteByMsg deletes rules with the given message.
+// Rules without a msg action are kept.
 func (rg *RuleGroup) DeleteByMsg(msg string) {
 	var kept []Rule
 	for _, r := range rg.rules {
-		if r.Msg.String() != msg {
+		if r.Msg == nil || r.Msg.String() != msg {
 			kept = append(kept, r)
 		}
 	}
@@ -150,7 +158,9 @@ func (rg *RuleGroup) Count() int {
 
 // Eval rules for the specified phase, between 1 and 5
 // Rules are evaluated in syntactic order and the evaluation finishes
-// as soon as an interruption has been triggered.
+// as soon as an interruption has been triggered (except in the logging phase),
+// or as soon as a rule turns the rule engine off with ctl:ruleEngine=Off
+// (in every phase, logging included).
 // Returns true if transaction is disrupted
 func (rg *RuleGroup) Eval(phase types.RulePhase, tx *Transaction) bool {
 	tx.DebugLogger().Debug().
@@ -164,9 +174,15 @@ func (rg *RuleGroup) Eval(phase types.RulePhase, tx *Transaction) bool {
 	// hot-path cost is this single atomic load + branch; the inner loop
 	// stays identical to the no-telemetry baseline.
 	perRuleTiming := tx.WAF.perRuleTimingEnabled.Load() && tx.WAF.ruleTimingSink != nil
+	// The previous phase emptied the cache when it ended, see below.
 	transformationCache := tx.transformationCache
-	for k := range transformationCache {
-		delete(transformationCache, k)
+	// The logging phase always runs, as in ModSecurity: a plain allow issued in an
+	// earlier phase skips the remaining request and response phases, not this one.
+	// An allow issued by a logging phase rule still stops the rest of the phase.
+	if phase == types.PhaseLogging && tx.AllowType == corazatypes.AllowTypeAll {
+		tx.DebugLogger().Debug().
+			Msg("Evaluating logging phase despite allow action")
+		tx.AllowType = corazatypes.AllowTypeUnset
 	}
 RulesLoop:
 	for i := range rg.rules {
@@ -181,7 +197,6 @@ RulesLoop:
 			// Execute the rule in inferred phases too if multiphase evaluation is enabled
 			// For chained rules, inferredPhases is not relevant, we rather have to run from minimal potentially
 			// matchable phase up to the rule's defined phase (chainMinPhase <= phase <= Phase_)
-			// At the first run chainMinPhase is not set, so we look at the parent chain rule's minimal phase.
 			// If it is not reached, we skip the whole chain, there is no chance to match it.
 			if !multiphaseEvaluation ||
 				(!r.HasChain && !r.has(phase)) ||
@@ -275,6 +290,20 @@ RulesLoop:
 		}
 		tx.Capture = false // we reset captures
 		usedRules++
+
+		// ctl:ruleEngine=Off is final for the transaction: once the rule that set it has
+		// been processed, no further rule or chain link is evaluated, as in ModSecurity v2.
+		// The rest of that rule's own actions still run. Rule.doEvaluate stops its chain,
+		// here we break the loop for the current phase, and Process* methods skip later phases.
+		// Only a rule can turn the engine off, and Eval is never entered with the engine off,
+		// so checking after each evaluated rule is enough.
+		if tx.IsRuleEngineOff() {
+			tx.DebugLogger().Debug().
+				Int("phase", int(phase)).
+				Int("rule_id", r.ID_).
+				Msg("Rule engine turned off by this rule, skipping the remaining rules")
+			break RulesLoop
+		}
 	}
 	tx.DebugLogger().Debug().
 		Int("phase", int(phase)).
@@ -288,6 +317,21 @@ RulesLoop:
 	}
 	// Reset Skip counter at the end of each phase. Skip actions work only within the current processing phase
 	tx.Skip = 0
+
+	// The cache is only valid within a phase, and its entries keep every transformed
+	// value alive. Empty it now rather than when the next phase starts: a connector
+	// waits for the upstream between the request and the response phases, and with
+	// many arguments (a large JSON body under CRS) the entries can weigh far more
+	// than the request itself. Deleting the entries keeps the map's table, which is
+	// what makes reusing it cheap; past a size that only such requests reach, drop
+	// the map instead so the table goes too.
+	if len(transformationCache) > maxRetainedTransformationCacheEntries {
+		tx.transformationCache = map[transformationKey]transformationValue{}
+	} else {
+		for k := range transformationCache {
+			delete(transformationCache, k)
+		}
+	}
 
 	elapsed := time.Now().UnixNano() - ts
 	tx.stopWatches[phase] = elapsed
@@ -303,17 +347,26 @@ func NewRuleGroup() RuleGroup {
 	return RuleGroup{}
 }
 
+// maxRetainedTransformationCacheEntries is the size past which a phase's
+// transformation cache is dropped rather than emptied in place.
+const maxRetainedTransformationCacheEntries = 8192
+
 type transformationKey struct {
 	// TODO(anuraaga): This is a big hack to support performance on TinyGo. TinyGo
 	// cannot efficiently compute a hashcode for a struct if it has embedded non-fixed
-	// size fields, for example string as we'd prefer to use here. A pointer is usable,
-	// and it works for us since we know that the arg key string is populated once per
-	// transaction phase and we would never have different string pointers with the same
-	// content, or more problematically same pointer for different content, as the strings
-	// will be alive throughout the phase.
-	argKey            *byte
-	argIndex          int
-	argVariable       variables.RuleVariable
+	// size fields, for example string as we'd prefer to use here. A pointer is usable:
+	// the pointer stored here keeps the value's memory alive, so the same pointer and
+	// length can never come back with different content. The opposite case, different
+	// pointers with the same content, only costs a duplicate entry, and is rare because
+	// collections hold their values throughout the phase.
+	//
+	// The identity is the value itself (data pointer + length), not the argument's key
+	// and position: collections backed by a map return FindAll() results in Go map
+	// iteration order, so an argument's position is not stable from one rule to the
+	// next within a phase. Variables that get a fresh string on every lookup would only
+	// leave entries behind, see transformationCacheable.
+	argValue          *byte
+	argValueLen       int
 	transformationsID int
 }
 

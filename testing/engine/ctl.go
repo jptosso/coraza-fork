@@ -85,6 +85,38 @@ var _ = profile.RegisterProfile(profile.Profile{
 			},
 		},
 		{
+			// A regex removal carries an empty KeyStr, which must not match an
+			// argument or cookie whose name is "" (GHSA-g4qm-m288-5cp9).
+			Title: "ruleRemoveTargetById regex key keeps empty-named keys",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/jobs?json.0.desc=attack&=attack",
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{300, 301},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/cookie-test",
+							Headers: map[string]string{
+								"Cookie": "__utma=attack; \x01=attack",
+							},
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{370, 371},
+						},
+					},
+				},
+			},
+		},
+		{
 			Title: "ruleRemoveTargetById regex key (POST JSON body)",
 			Stages: []profile.Stage{
 				{
@@ -149,6 +181,194 @@ var _ = profile.RegisterProfile(profile.Profile{
 				},
 			},
 		},
+		{
+			Title: "ruleRemoveTargetById chain child",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-id?json.content=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Rule 340 removes ARGS_GET:json.content from rule 341.
+							// Rule 341 is a chain whose child inspects ARGS_GET; the exclusion must
+							// propagate to the chain child.
+							TriggeredRules:    []int{340},
+							NonTriggeredRules: []int{341},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-id?other=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Negative: ctl removes ARGS_GET:json.content only. ARGS_GET:other is
+							// not excluded, so the chain child must still match.
+							TriggeredRules: []int{340, 341},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "ruleRemoveTargetByMsg chain child",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-msg?json.content=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Rule 360 removes ARGS_GET:json.content from all rules whose parent
+							// has msg:'argument too long'. Rule 361 is a chain with that parent msg
+							// whose child inspects ARGS_GET; the exclusion must propagate.
+							TriggeredRules:    []int{360},
+							NonTriggeredRules: []int{361},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-msg?other=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Negative: only ARGS_GET:json.content is removed; chain child still fires on `other`.
+							TriggeredRules: []int{360, 361},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "ruleRemoveTargetByTag chain child",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-tag?json.content=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Rule 350 removes ARGS_GET:json.content from all rules tagged OWASP_CRS.
+							// Rule 351 is a chain tagged OWASP_CRS whose child inspects ARGS_GET; the
+							// exclusion must propagate to the chain child.
+							TriggeredRules:    []int{350},
+							NonTriggeredRules: []int{351},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/api/chain-tag?other=attack",
+						},
+						Output: profile.ExpectedOutput{
+							// Negative: only ARGS_GET:json.content is removed; chain child still fires on `other`.
+							TriggeredRules: []int{350, 351},
+						},
+					},
+				},
+			},
+		},
+		{
+			// seclang-spec ADR-0034: once ctl:ruleEngine=Off has run, no later rule of the
+			// transaction is evaluated, so a later ctl:ruleEngine cannot undo it.
+			Title: "ruleEngine=Off is final for the transaction",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-test?engine_off=1&mode=on",
+						},
+						Output: profile.ExpectedOutput{
+							// Rule 402 would set the engine back On and let rule 404 deny.
+							TriggeredRules:    []int{400},
+							NonTriggeredRules: []int{401, 402, 404},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-test?engine_off=1&mode=detect",
+						},
+						Output: profile.ExpectedOutput{
+							// Rule 403 would set DetectionOnly, and rule 404 would inspect phase 2.
+							TriggeredRules:    []int{400},
+							NonTriggeredRules: []int{401, 403, 404},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-test?mode=on",
+						},
+						Output: profile.ExpectedOutput{
+							// Negative: without Off the later rules run and rule 404 denies.
+							TriggeredRules:    []int{401, 402, 404},
+							NonTriggeredRules: []int{400},
+							Interruption: &profile.ExpectedInterruption{
+								RuleID: 404,
+								Action: "deny",
+								Status: 403,
+							},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-test?chain_off=1&mode=on",
+						},
+						Output: profile.ExpectedOutput{
+							// The chain link of rule 411 would set the engine back On and let rule 404 deny.
+							TriggeredRules:    []int{401, 402},
+							NonTriggeredRules: []int{411, 412, 404},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-test?chain_last_off=1",
+						},
+						Output: profile.ExpectedOutput{
+							// Off set by the last link: the chain matches, then nothing else runs.
+							TriggeredRules:    []int{401, 410},
+							NonTriggeredRules: []int{412, 404},
+						},
+					},
+				},
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							Method: "GET",
+							URI:    "/engine-log?log_off=1",
+						},
+						Output: profile.ExpectedOutput{
+							// Off set in the logging phase, where the interruption check does not
+							// stop the loop: rule 421 comes later in phase 5 and must not run.
+							TriggeredRules:    []int{420},
+							NonTriggeredRules: []int{421},
+						},
+					},
+				},
+			},
+		},
 	},
 	Rules: `
 SecDebugLogLevel 9
@@ -190,6 +410,12 @@ SecRule ARGS_GET "@rx ." "id:201, phase:1, log"
 SecRule REQUEST_URI "@beginsWith /api/jobs" "id:300,phase:1,pass,log,ctl:ruleRemoveTargetById=301;ARGS_GET:/^json\.\d+\.desc$/"
 SecRule ARGS_GET "@rx attack" "id:301,phase:1,log"
 
+# ruleRemoveTargetById regex key test (cookies):
+# Rule 370 removes REQUEST_COOKIES matching /^__utm/ from rule 371. A cookie whose
+# name trims to "" must still reach rule 371.
+SecRule REQUEST_URI "@beginsWith /api/cookie-test" "id:370,phase:1,pass,log,ctl:ruleRemoveTargetById=371;REQUEST_COOKIES:/^__utm/"
+SecRule REQUEST_COOKIES "@rx attack" "id:371,phase:1,log"
+
 # ruleRemoveTargetById regex key test (POST JSON body):
 # Rule 310 activates JSON body processor for application/json requests.
 # Rule 311 removes ARGS_POST matching /^json\.\d+\.desc$/ from rule 312 when URI starts with /api/jsonjobs.
@@ -210,5 +436,49 @@ SecRule ARGS_GET "@rx attack" "id:321,phase:1,log,tag:OWASP_CRS"
 # Rule 331 has msg:'web shell detection' and would normally match the attack args but must be suppressed.
 SecRule REQUEST_URI "@beginsWith /api/msg-test" "id:330,phase:1,pass,log,ctl:ruleRemoveTargetByMsg=web shell detection;ARGS_GET:/^json\.\d+\.desc$/"
 SecRule ARGS_GET "@rx attack" "id:331,phase:1,log,msg:'web shell detection'"
+
+# ruleRemoveTargetById chain child test:
+# Rule 340 removes ARGS_GET:json.content from rule 341. Rule 341 is a chain whose
+# CHILD inspects ARGS_GET. The exclusion must propagate to the chain child or the
+# request will be blocked by the child despite the ctl removal (issue #1610).
+SecRule REQUEST_URI "@beginsWith /api/chain-id" "id:340,phase:1,pass,log,ctl:ruleRemoveTargetById=341;ARGS_GET:json.content"
+SecRule REQUEST_METHOD "@rx ^GET$" "id:341,phase:1,log,chain"
+    SecRule ARGS_GET "@rx attack" ""
+
+# ruleRemoveTargetByTag chain child test (mirrors the CRS WordPress plugin case):
+# Rule 350 removes ARGS_GET:json.content from all rules tagged OWASP_CRS. Rule 351
+# is a chain tagged OWASP_CRS whose CHILD inspects ARGS_GET.
+SecRule REQUEST_URI "@beginsWith /api/chain-tag" "id:350,phase:1,pass,log,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS_GET:json.content"
+SecRule REQUEST_METHOD "@rx ^GET$" "id:351,phase:1,log,tag:OWASP_CRS,chain"
+    SecRule ARGS_GET "@rx attack" ""
+
+# ruleRemoveTargetByMsg chain child test:
+# Rule 360 removes ARGS_GET:json.content from all rules with msg:'argument too long'.
+# Rule 361 is a chain whose PARENT has that msg and whose CHILD inspects ARGS_GET.
+SecRule REQUEST_URI "@beginsWith /api/chain-msg" "id:360,phase:1,pass,log,ctl:ruleRemoveTargetByMsg=argument too long;ARGS_GET:json.content"
+SecRule REQUEST_METHOD "@rx ^GET$" "id:361,phase:1,log,msg:'argument too long',chain"
+    SecRule ARGS_GET "@rx attack" ""
+
+# ruleEngine=Off is final (seclang-spec ADR-0034):
+# Rule 400 turns the engine off. Rules 402 and 403 come later in the same phase and
+# would switch it back On or to DetectionOnly; once Off has run they must not run,
+# and neither must rule 401 or the phase 2 rule 404.
+SecRule ARGS_GET:engine_off "@streq 1" "id:400,phase:1,pass,log,ctl:ruleEngine=Off"
+SecRule REQUEST_URI "@beginsWith /engine-test" "id:401,phase:1,pass,log"
+SecRule ARGS_GET:mode "@streq on" "id:402,phase:1,pass,log,ctl:ruleEngine=On"
+SecRule ARGS_GET:mode "@streq detect" "id:403,phase:1,pass,log,ctl:ruleEngine=DetectionOnly"
+# Chains, as in ModSecurity v2: Off set by the last link still matches the chain (410).
+# Off set by an earlier link stops the chain, which does not match, so the next link
+# cannot set the engine back On (411). Either way rule 412 must not run.
+SecRule ARGS_GET:chain_last_off "@streq 1" "id:410,phase:1,pass,log,chain"
+    SecRule REQUEST_URI "@beginsWith /engine-test" "ctl:ruleEngine=Off"
+SecRule ARGS_GET:chain_off "@streq 1" "id:411,phase:1,pass,log,ctl:ruleEngine=Off,chain"
+    SecRule ARGS_GET:mode "@streq on" "ctl:ruleEngine=On"
+SecRule REQUEST_URI "@beginsWith /engine-test" "id:412,phase:1,pass,log"
+# Last, so that multiphase evaluation also runs it after the rules above.
+SecRule REQUEST_URI "@beginsWith /engine-test" "id:404,phase:2,deny,status:403,log"
+# Off set in the logging phase stops the rest of that phase too.
+SecRule ARGS_GET:log_off "@streq 1" "id:420,phase:5,pass,log,ctl:ruleEngine=Off"
+SecRule REQUEST_URI "@beginsWith /engine-log" "id:421,phase:5,pass,log"
 `,
 })

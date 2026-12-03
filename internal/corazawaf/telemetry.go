@@ -4,6 +4,7 @@
 package corazawaf
 
 import (
+	"strings"
 	"time"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
@@ -32,6 +33,11 @@ func (w *WAF) SetTelemetrySink(sink plugintypes.TelemetrySink) {
 	} else {
 		w.ruleTimingSink = nil
 	}
+	if ts, ok := sink.(plugintypes.TXVariablesSink); ok {
+		w.txVariablesSink = ts
+	} else {
+		w.txVariablesSink = nil
+	}
 }
 
 // SetPerRuleTimingEnabled toggles per-rule timing emission at runtime.
@@ -44,6 +50,13 @@ func (w *WAF) SetPerRuleTimingEnabled(enabled bool) {
 // PerRuleTimingEnabled reports whether per-rule timing is currently active.
 func (w *WAF) PerRuleTimingEnabled() bool {
 	return w.perRuleTimingEnabled.Load()
+}
+
+// HasRuleTimingSink reports whether the configured sink implements
+// plugintypes.RuleTimingSink. Without one, enabling per-rule timing has no
+// effect.
+func (w *WAF) HasRuleTimingSink() bool {
+	return w.ruleTimingSink != nil
 }
 
 // emitRuleTimed fires a RuleTimingEvent. Callers (rulegroup.Eval) must have
@@ -82,13 +95,14 @@ func (tx *Transaction) emitPhaseEnd(phase types.RulePhase, duration time.Duratio
 		return
 	}
 	sink.OnTransaction(plugintypes.TransactionEvent{
-		Kind:           plugintypes.TransactionEventPhaseEnd,
-		TransactionID:  tx.id,
-		Context:        tx.context,
-		Phase:          phase,
-		PhaseDuration:  duration,
-		RulesEvaluated: rulesEvaluated,
-		Interruption:   tx.interruption,
+		Kind:              plugintypes.TransactionEventPhaseEnd,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Phase:             phase,
+		PhaseDuration:     duration,
+		RulesEvaluated:    rulesEvaluated,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
 	})
 }
 
@@ -100,10 +114,55 @@ func (tx *Transaction) emitTransactionFinish() {
 		return
 	}
 	sink.OnTransaction(plugintypes.TransactionEvent{
-		Kind:          plugintypes.TransactionEventFinish,
+		Kind:              plugintypes.TransactionEventFinish,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
+	})
+}
+
+// emitBodyProcessed emits a TransactionEventBodyProcessed event for a body
+// that was handed to a body processor. err is nil on success.
+func (tx *Transaction) emitBodyProcessed(phase types.RulePhase, processor string, err error) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnTransaction(plugintypes.TransactionEvent{
+		Kind:              plugintypes.TransactionEventBodyProcessed,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Phase:             phase,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
+		BodyProcessor:     strings.ToLower(processor),
+		BodyProcessorErr:  err,
+	})
+}
+
+// txVariablesView is the read-only plugintypes.TXVariables handed to a
+// TXVariablesSink. Converting a *Transaction to it does not allocate.
+type txVariablesView Transaction
+
+// Get implements plugintypes.TXVariables.
+func (v *txVariablesView) Get(key string) []string {
+	return v.variables.tx.Get(key)
+}
+
+// emitTXVariables hands the TX collection to a TXVariablesSink. It must run
+// before the variables are reset; Close makes sure they are reset even if
+// the sink does not return.
+func (tx *Transaction) emitTXVariables() {
+	sink := tx.WAF.txVariablesSink
+	if sink == nil {
+		return
+	}
+	sink.OnTXVariables(plugintypes.TXVariablesEvent{
 		TransactionID: tx.id,
 		Context:       tx.context,
 		Interruption:  tx.interruption,
+		TX:            (*txVariablesView)(tx),
 	})
 }
 
@@ -139,8 +198,101 @@ func (tx *Transaction) emitEngineError(kind plugintypes.EngineEventKind, err err
 	sink.OnEngineError(plugintypes.EngineEvent{
 		Kind:          kind,
 		TransactionID: tx.id,
+		Context:       tx.context,
 		Phase:         tx.lastPhase,
 		Err:           err,
 		Message:       msg,
 	})
+}
+
+// emitInputTruncated emits an EngineEventInputTruncated event the first time
+// input is dropped at the given stage in this transaction. Later drops at the
+// same stage are not reported again, so the number of sink calls is bounded
+// by the number of stages rather than by the size of the input.
+func (tx *Transaction) emitInputTruncated(stage plugintypes.InputStage, msg string) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	bit := uint8(1) << stage
+	if tx.truncatedStages&bit != 0 {
+		return
+	}
+	tx.truncatedStages |= bit
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventInputTruncated,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		Stage:         stage,
+		Message:       msg,
+	})
+}
+
+// emitBodyLimitRejected emits an EngineEventBodyLimitRejected event for a
+// body refused under the Reject limit action.
+func (tx *Transaction) emitBodyLimitRejected(stage plugintypes.InputStage) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventBodyLimitRejected,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		Stage:         stage,
+		Message:       "body exceeded configured limit",
+	})
+}
+
+// emitRuleError emits an EngineEventRuleError event for the given rule ID.
+func (tx *Transaction) emitRuleError(ruleID int, err error) {
+	sink := tx.WAF.TelemetrySink
+	if sink == nil {
+		return
+	}
+	sink.OnEngineError(plugintypes.EngineEvent{
+		Kind:          plugintypes.EngineEventRuleError,
+		TransactionID: tx.id,
+		Context:       tx.context,
+		Phase:         tx.lastPhase,
+		RuleID:        ruleID,
+		Err:           err,
+		Message:       "rule transformation failed",
+	})
+}
+
+// holdArgumentsLimitReached prepares the detection of arguments dropped by a
+// body processor. The URLENCODED and JSON processors stop at SecArgumentsLimit
+// themselves and only set ARGUMENTS_LIMIT_REACHED, which an earlier stage may
+// already have set. When a sink is configured and the variable is set, it is
+// cleared for the duration of the processor call, and true is returned so
+// that emitBodyArgumentsTruncated restores it. No rule runs in between, so
+// rules see the same value as without telemetry. With no sink this does
+// nothing and returns false.
+func (tx *Transaction) holdArgumentsLimitReached() bool {
+	if tx.WAF.TelemetrySink == nil {
+		return false
+	}
+	if tx.variables.argumentsLimitReached.Get() != "1" {
+		return false
+	}
+	tx.variables.argumentsLimitReached.Set("0")
+	return true
+}
+
+// emitBodyArgumentsTruncated reports arguments dropped by the body processor
+// that just ran, and restores ARGUMENTS_LIMIT_REACHED if
+// holdArgumentsLimitReached cleared it.
+func (tx *Transaction) emitBodyArgumentsTruncated(held bool, stage plugintypes.InputStage) {
+	if tx.WAF.TelemetrySink == nil {
+		return
+	}
+	if tx.variables.argumentsLimitReached.Get() == "1" {
+		tx.emitInputTruncated(stage, "body processor arguments over limit")
+	}
+	if held {
+		tx.variables.argumentsLimitReached.Set("1")
+	}
 }

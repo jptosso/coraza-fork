@@ -30,11 +30,33 @@ type WAF interface {
 }
 
 // NewWAF creates a new WAF instance with the provided configuration.
-func NewWAF(config WAFConfig) (WAF, error) {
+func NewWAF(config WAFConfig) (_ WAF, err error) {
 	initStart := time.Now()
 	c := config.(*wafConfig)
 
+	// A configured telemetry sink hears about construction failures, which
+	// otherwise only reach the caller: directive errors as EngineEventParse,
+	// everything else as EngineEventInit.
+	failKind := plugintypes.EngineEventInit
+	if sink := c.telemetrySink; sink != nil {
+		defer func() {
+			if err != nil {
+				sink.OnEngineError(plugintypes.EngineEvent{
+					Kind:    failKind,
+					Err:     err,
+					Message: "waf construction failed",
+				})
+			}
+		}()
+	}
+
 	waf := corazawaf.NewWAF()
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = waf.Close()
+		}
+	}()
 
 	if environment.HasAccessToFS {
 		if err := environment.IsDirWritable(waf.TmpDir); err != nil {
@@ -63,6 +85,7 @@ func NewWAF(config WAFConfig) (WAF, error) {
 		parser.SetRoot(c.fsRoot)
 	}
 
+	failKind = plugintypes.EngineEventParse
 	for _, r := range c.rules {
 		switch {
 		case r.rule != nil:
@@ -79,6 +102,8 @@ func NewWAF(config WAFConfig) (WAF, error) {
 			}
 		}
 	}
+
+	failKind = plugintypes.EngineEventInit
 
 	populateAuditLog(waf, c)
 
@@ -137,6 +162,7 @@ func NewWAF(config WAFConfig) (WAF, error) {
 		})
 	}
 
+	initialized = true
 	return wafWrapper{waf: waf}, nil
 }
 
@@ -203,4 +229,11 @@ func (w wafWrapper) SetPerRuleTimingEnabled(enabled bool) {
 // PerRuleTimingEnabled reports the current per-rule timing flag state.
 func (w wafWrapper) PerRuleTimingEnabled() bool {
 	return w.waf.PerRuleTimingEnabled()
+}
+
+// HasRuleTimingSink reports whether the configured telemetry sink
+// implements RuleTimingSink, that is whether per-rule timing can emit.
+// Exported so experimental.WAFEnablePerRuleTiming can type-assert to it.
+func (w wafWrapper) HasRuleTimingSink() bool {
+	return w.waf.HasRuleTimingSink()
 }
