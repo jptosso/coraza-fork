@@ -82,7 +82,8 @@ const (
 //     Pattern matching is always case-insensitive because variable names are lowercased before comparison.
 //     Users do not need to use the `!` character before the target list.
 //
-//  2. Option `ruleRemoveById` is triggered at run time and should be specified before the rule in which it is disabling.
+//  2. Options `ruleRemoveById`, `ruleRemoveByMsg`, and `ruleRemoveByTag` are per-transaction run-time removals
+//     and should be specified before the rule they are disabling.
 //
 //  3. Option `requestBodyProcessor` allows you to configure the request body processor.
 //     By default, Coraza will use the `URLENCODED` and `MULTIPART` processors to process an `application/x-www-form-urlencoded` and a `multipart/form-data` body respectively.
@@ -96,8 +97,15 @@ const (
 //  4. Option `forceRequestBodyVariable“ allows you to configure the `REQUEST_BODY` variable to be set when there is no request body processor configured.
 //     This allows for inspection of request bodies of unknown types.
 //
+//  5. Option `ruleEngine` changes the engine mode for the rest of the transaction, and `ctl:ruleEngine=Off` is final:
+//     once the rule that sets it has run, no further rule or chain link is evaluated, in any phase, the logging phase included.
+//     A `ctl:ruleEngine=On` or `=DetectionOnly` in a later rule therefore never runs, and a rule that must still run has to come before the `Off`.
+//     The actions of one rule still run in order, as in ModSecurity v2: a rule that lists `ctl:ruleEngine=Off` and then another `ctl:ruleEngine` ends with the second mode.
+//     When a chain link other than the last sets `Off`, it applies as soon as that link matches and the chain stops there without matching:
+//     put the `ctl` on the last link to scope it to the whole chain. The audit log is still written.
+//
 // Example:
-// ```
+// ```seclang
 // # Parse requests with Content-Type "text/xml" as XML
 // SecRule REQUEST_CONTENT_TYPE ^text/xml "nolog,pass,id:106,phase:1,ctl:requestBodyProcessor=XML"
 //
@@ -414,7 +422,7 @@ func parseCtl(data string, memoizer plugintypes.Memoizer) (ctlFunctionType, stri
 		}
 		var err error
 		if memoizer != nil {
-			re, compileErr := memoizer.Do(rxPattern, func() (any, error) { return regexp.Compile(rxPattern) })
+			re, compileErr := memoizer.Do("regexp:"+rxPattern, func() (any, error) { return regexp.Compile(rxPattern) })
 			if compileErr != nil {
 				return ctlUnknown, "", 0, "", nil, fmt.Errorf("invalid regex in ctl collection key: %w", compileErr)
 			}

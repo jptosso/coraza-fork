@@ -20,7 +20,7 @@ import (
 // Creates, removes, or updates a variable. Variable names are **case-insensitive**.
 //
 // Example:
-// ```
+// ```seclang
 // # Create a variable and set its value to 1 (usually used for setting flags)
 // `setvar:TX.score`
 //
@@ -94,19 +94,34 @@ func (a *setvarFn) Init(_ plugintypes.RuleMetadata, data string) error {
 		a.key = macro
 	}
 
-	if valOk {
-		macro, err := macro.NewMacro(val)
-		if err != nil {
-			return err
+	if !valOk {
+		if a.isRemove {
+			// Removing a variable takes no value
+			return nil
 		}
-		a.value = macro
+		// Without a value the variable is set to 1 (usually used for setting flags),
+		// as ModSecurity does
+		val = "1"
 	}
-	return nil
+	if val == "" {
+		// An empty value sets the variable to the empty string; Evaluate handles a nil macro
+		return nil
+	}
+	a.value, err = macro.NewMacro(val)
+	return err
 }
 
 func (a *setvarFn) Evaluate(r plugintypes.RuleMetadata, tx plugintypes.TransactionState) {
 	key := a.key.Expand(tx)
-	value := a.value.Expand(tx)
+	if key == "" {
+		// The key is a macro naming an unset variable
+		tx.DebugLogger().Debug().Int("rule_id", r.ID()).Str("var_key", a.key.String()).Msg("setvar key expanded to the empty string, skipping")
+		return
+	}
+	value := ""
+	if a.value != nil {
+		value = a.value.Expand(tx)
+	}
 	tx.DebugLogger().Debug().
 		Str("var_key", key).
 		Str("var_value", value).
