@@ -90,13 +90,14 @@ func (tx *Transaction) emitPhaseEnd(phase types.RulePhase, duration time.Duratio
 		return
 	}
 	sink.OnTransaction(plugintypes.TransactionEvent{
-		Kind:           plugintypes.TransactionEventPhaseEnd,
-		TransactionID:  tx.id,
-		Context:        tx.context,
-		Phase:          phase,
-		PhaseDuration:  duration,
-		RulesEvaluated: rulesEvaluated,
-		Interruption:   tx.interruption,
+		Kind:              plugintypes.TransactionEventPhaseEnd,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Phase:             phase,
+		PhaseDuration:     duration,
+		RulesEvaluated:    rulesEvaluated,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
 	})
 }
 
@@ -108,10 +109,11 @@ func (tx *Transaction) emitTransactionFinish() {
 		return
 	}
 	sink.OnTransaction(plugintypes.TransactionEvent{
-		Kind:          plugintypes.TransactionEventFinish,
-		TransactionID: tx.id,
-		Context:       tx.context,
-		Interruption:  tx.interruption,
+		Kind:              plugintypes.TransactionEventFinish,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
 	})
 }
 
@@ -123,13 +125,14 @@ func (tx *Transaction) emitBodyProcessed(phase types.RulePhase, processor string
 		return
 	}
 	sink.OnTransaction(plugintypes.TransactionEvent{
-		Kind:             plugintypes.TransactionEventBodyProcessed,
-		TransactionID:    tx.id,
-		Context:          tx.context,
-		Phase:            phase,
-		Interruption:     tx.interruption,
-		BodyProcessor:    strings.ToLower(processor),
-		BodyProcessorErr: err,
+		Kind:              plugintypes.TransactionEventBodyProcessed,
+		TransactionID:     tx.id,
+		Context:           tx.context,
+		Phase:             phase,
+		Interruption:      tx.interruption,
+		InterruptionPhase: tx.interruptionPhase,
+		BodyProcessor:     strings.ToLower(processor),
+		BodyProcessorErr:  err,
 	})
 }
 

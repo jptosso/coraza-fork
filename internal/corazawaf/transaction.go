@@ -55,6 +55,10 @@ type Transaction struct {
 	// True if the transaction has been disrupted by any rule
 	interruption *types.Interruption
 
+	// interruptionPhase is the phase in which interruption was set. It is
+	// only reported to the telemetry sink.
+	interruptionPhase types.RulePhase
+
 	// detectionOnlyInterruption keeps track of the interruption that would have been performed if the engine was On.
 	// It provides visibility of what would have happened in On mode when the engine is set to "DetectionOnly"
 	// and is used to correctly emit relevant only audit logs in DetectionOnly mode (When the rules would have
@@ -345,6 +349,7 @@ func (tx *Transaction) Interrupt(interruption *types.Interruption) {
 	switch tx.RuleEngine {
 	case types.RuleEngineOn:
 		tx.interruption = interruption
+		tx.interruptionPhase = tx.lastPhase
 	case types.RuleEngineDetectionOnly:
 		// In DetectionOnly mode, the interruption is not actually triggered, which means that
 		// further rules will continue to be evaluated and more actions can be executed.
@@ -638,7 +643,10 @@ func (tx *Transaction) MatchRule(r *Rule, mds []types.MatchData) {
 		tx.WAF.ErrorLogCb(mr)
 	}
 
-	tx.emitRuleMatch(r, actionName, mr.Disruptive_, mds)
+	// A disruptive action in the logging phase cannot be enforced: the
+	// response has already been sent. mr.Disruptive_ keeps its meaning for
+	// the audit and error logs; the sink is told what actually happened.
+	tx.emitRuleMatch(r, actionName, mr.Disruptive_ && tx.lastPhase != types.PhaseLogging, mds)
 }
 
 // GetStopWatch is used to debug phase durations
@@ -963,6 +971,11 @@ func setAndReturnBodyLimitInterruption(tx *Transaction, status int, stage plugin
 	tx.interruption = &types.Interruption{
 		Status: status,
 		Action: "deny",
+	}
+	// The body is refused while it is received, before the rules of its phase.
+	tx.interruptionPhase = types.PhaseRequestBody
+	if stage == plugintypes.InputStageResponseBody {
+		tx.interruptionPhase = types.PhaseResponseBody
 	}
 	tx.emitBodyLimitRejected(stage)
 	return tx.interruption, 0, nil

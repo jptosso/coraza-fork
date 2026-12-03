@@ -27,7 +27,9 @@ const (
 	TransactionEventPhaseEnd
 
 	// TransactionEventFinish is emitted once, at transaction close. Carries
-	// the final interruption (if any) so a sink can classify the outcome.
+	// the final interruption (if any) and the phase it was raised in, so a
+	// sink can classify the outcome. An interruption raised in the logging
+	// phase did not block anything: the response had already been sent.
 	TransactionEventFinish
 
 	// TransactionEventBodyProcessed is emitted once for each request or
@@ -94,6 +96,18 @@ type TransactionEvent struct {
 	// nil if the transaction has not been interrupted.
 	Interruption *types.Interruption
 
+	// InterruptionPhase is the phase in which Interruption was raised, and
+	// zero when Interruption is nil. A body refused by the Reject limit
+	// action reports PhaseRequestBody or PhaseResponseBody. An interruption
+	// in PhaseLogging was not enforced, since the response had already
+	// been sent; a sink counting blocks should exclude it.
+	//
+	// The engine keeps only the latest interruption: a disruptive rule in
+	// the logging phase replaces an interruption raised earlier. The
+	// PhaseEnd event of the earlier phase still carries the earlier
+	// interruption.
+	InterruptionPhase types.RulePhase
+
 	// BodyProcessor is only meaningful for TransactionEventBodyProcessed:
 	// the lowercase name of the body processor that ran (for example
 	// "urlencoded", "json", "xml", "multipart"), as set by
@@ -136,10 +150,13 @@ type RuleMatchEvent struct {
 	Action string
 
 	// Enforced is true when the engine actually applied the Action — i.e.
-	// the rule engine is On (not DetectionOnly) and the rule had a
-	// disruptive-type action. In DetectionOnly mode, Action still carries
-	// the intended action but Enforced is false so sinks can distinguish
-	// "would-be blocks" from real ones.
+	// the rule engine is On (not DetectionOnly), the rule had a
+	// disruptive-type action, and the match was not in the logging phase.
+	// In DetectionOnly mode, Action still carries the intended action but
+	// Enforced is false so sinks can distinguish "would-be blocks" from
+	// real ones. In the logging phase the response has already been sent,
+	// so a disruptive match there reports Enforced=false too, unlike
+	// MatchedRule.Disruptive() in the audit and error logs.
 	Enforced bool
 
 	// Data carries the matched variables and their values.
